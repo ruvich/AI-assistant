@@ -36,6 +36,8 @@ dependencies = [
     "beautifulsoup4>=4.12",
     # Токены
     "tiktoken>=0.8",
+    # Файловые инструменты: разбор .gitignore (CORE-04)
+    "pathspec>=0.12",
 ]
 
 [project.scripts]
