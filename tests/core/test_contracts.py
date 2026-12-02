@@ -106,7 +106,7 @@ def test_settings_from_project_config(monkeypatch: pytest.MonkeyPatch) -> None:
         s = get_settings()
         assert s.llm.main_model == "main"
         assert s.app.name == "Ассистент"
-        assert s.owner.timezone == "Asia/Tomsk"
+        assert s.owner.timezone == "Europe/Amsterdam"
         assert [m.name for m in s.mcp_servers] == ["demo", "demo_http"]
         assert s.mcp_servers[0].transport == "stdio" and s.mcp_servers[0].command
         assert s.integrations.external_calendars[0].url_env == "SCHEDULE_ICS_URL"
@@ -201,7 +201,7 @@ async def test_mock_stream_script_and_exhaustion() -> None:
 
 async def test_mock_embed_deterministic_and_normalized() -> None:
     llm = MockLLMClient([], embed_dim=64)
-    a, b, c = await llm.embed(["я пью кофе", "я пью кофе", "погода в Томске"])
+    a, b, c = await llm.embed(["я пью кофе", "я пью кофе", "погода в Амстердаме"])
     assert a == b and len(a) == 64
     assert math.isclose(math.sqrt(sum(x * x for x in a)), 1.0)
     cos = sum(x * y for x, y in zip(a, c))

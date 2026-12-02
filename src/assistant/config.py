@@ -35,7 +35,7 @@ class AppCfg(BaseModel):
 
 class OwnerCfg(BaseModel):
     user_id: str = "owner"
-    timezone: str = "Asia/Tomsk"
+    timezone: str = "Europe/Amsterdam"
 
 
 class LlmCfg(BaseModel):

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from assistant.config import AgentCfg, AppCfg, Settings
+from assistant.config import AgentCfg, AppCfg, OwnerCfg, Settings
 from assistant.contracts import (
     AgentEvent,
     LLMDone,
@@ -117,6 +117,7 @@ class Harness:
     ):
         self.settings = Settings(
             app=AppCfg(name="ТестБот"),
+            owner=OwnerCfg(timezone="Europe/Amsterdam"),
             agent=AgentCfg(max_steps=max_steps, tool_output_limit=limit),
             workspace_root=tmp_path / "workspaces",
         )
@@ -179,11 +180,11 @@ async def test_text_answer(tmp_path: Path) -> None:
     final = h.of("final")[0].data
     assert final["text"] == result.text and final["steps"] == 1 and final["usage"]["input_tokens"] == 10
 
-    # контекст первого вызова: системный промпт с названием и датой, затем user
+    # контекст первого вызова: системный промпт с названием, блок env с датой, затем user
     messages, tools = h.llm.calls[0]
-    assert messages[0].role == "system"
-    assert "ТестБот" in (messages[0].content or "") and "2026-12-03" in (messages[0].content or "")
-    assert messages[1] == Message(role="user", content="привет")
+    assert messages[0].role == "system" and "ТестБот" in (messages[0].content or "")
+    assert messages[1].kind == "env" and "2026-12-03 08:05, Europe/Amsterdam" in (messages[1].content or "")
+    assert messages[2] == Message(role="user", content="привет")
     assert tools is not None and [t.name for t in tools] == ["echo"]
     assert h.llm.models == ["main"]
 

@@ -23,6 +23,7 @@ from assistant.contracts import (
     LLMDone,
     LLMError,
     LongTermMemory,
+    MemoryItem,
     Message,
     SessionStore,
     Task,
@@ -34,10 +35,14 @@ from assistant.contracts import (
     Usage,
 )
 from assistant.llm.client import to_openai_messages, to_openai_tools
+from assistant.observability.logging import get_logger
 from assistant.observability.tracing import span
 from assistant.tools.registry import ToolRegistry
 
+from . import agents_md
 from .context import ContextBuilder
+
+log = get_logger(__name__)
 
 PREVIEW_LIMIT = 300
 APPROVE_ARGS_LIMIT = 120
@@ -83,6 +88,8 @@ class Agent:
         self.skills = skills
         self.context = context or ContextBuilder(settings)
         self.tool_timeout_s: float = settings.sandbox.max_timeout_s + 30
+        # Какие вложенные AGENTS.md уже показаны модели — по сессиям; сбрасывается при compaction
+        self._agents_md_seen: dict[str, set[str]] = {}
 
     # ---------- Основной цикл ----------
 
@@ -115,6 +122,8 @@ class Agent:
                 emit=emit,
             )
             await self.sessions.append(task.session_id, [Message(role="user", content=task.text)])
+            memory_items = await self._recall(task)
+            seen = self._agents_md_seen.setdefault(task.session_id, set())
 
             usage = Usage()
             final_text: str | None = None
@@ -125,7 +134,7 @@ class Agent:
                     raise TaskCancelled(task.id)
                 async with span("agent.step", "CHAIN", {"step": step}):
                     history = await self.sessions.load_history(task.session_id)
-                    messages = self.context.build(task, history)
+                    messages = self.context.build(task, history, memory_items, self._skills_index())
                     done = await self._call_model(task, messages, cancel, send)
                     usage = usage.add(done.usage)
                     reply = done.message.model_copy(update={"role": "assistant", "kind": "normal"})
@@ -134,13 +143,33 @@ class Agent:
                     if not reply.tool_calls:
                         final_text = reply.content or ""
                         break
-                    await self._run_tool_calls(task, reply.tool_calls, ctx, approve, cancel, send)
+                    with agents_md.tracking(seen):
+                        await self._run_tool_calls(task, reply.tool_calls, ctx, approve, cancel, send)
 
             if final_text is None:
                 final_text = f"Остановлено: достигнут лимит шагов ({max_steps})"
             task_span.set_attribute("output.value", final_text)
             await send("final", {"text": final_text, "usage": usage.model_dump(), "steps": step})
             return FinalResult(text=final_text, usage=usage, steps=step)
+
+    async def _recall(self, task: Task) -> list[MemoryItem]:
+        """Факты о владельце для блока env. Память необязательна: сбой не должен ронять задачу."""
+        if self.memory is None:
+            return []
+        try:
+            return await self.memory.recall(task.user_id, task.text, k=self.settings.agent.memory_recall_k)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("memory.recall_failed", error=f"{type(exc).__name__}: {exc}", task_id=task.id)
+            return []
+
+    def _skills_index(self) -> str | None:
+        """Индекс навыков (CORE-06); до него — None."""
+        index_text = getattr(self.skills, "index_text", None)
+        return index_text() if callable(index_text) else None
+
+    def reset_agents_md(self, session_id: str) -> None:
+        """После compaction вложенные AGENTS.md снова нужно показать модели (CORE-07 вызывает это)."""
+        self._agents_md_seen.pop(session_id, None)
 
     async def _call_model(
         self, task: Task, messages: list[Message], cancel: asyncio.Event, send: Any
@@ -264,22 +293,28 @@ class Agent:
 
     async def context_breakdown(self, session_id: str) -> dict[str, int]:
         """Временная оценка len(json) / 4; точный подсчёт tiktoken — CORE-07."""
-        if await self.sessions.get(session_id) is None:
+        info = await self.sessions.get(session_id)
+        if info is None:
             raise KeyError(f"Session not found: {session_id}")
         history = await self.sessions.load_history(session_id)
+        probe = Task(id="-", user_id=info.user_id, session_id=session_id, channel=info.channel, text="")
+        messages = self.context.build(probe, history, None, self._skills_index())
 
         def estimate(obj: Any) -> int:
             return len(json.dumps(obj, ensure_ascii=False)) // 4
 
-        system = estimate(to_openai_messages([self.context.system_message()]))
-        tools = estimate(to_openai_tools(self.registry.specs()))
-        hist = estimate(to_openai_messages(history))
-        return {
-            "system": system,
-            "tools": tools,
-            "agents_md": 0,
-            "skills": 0,
-            "history": hist,
-            "total": system + tools + hist,
-            "window": self.settings.llm.context_window,
-        }
+        sections = {"system": [], "agents_md": [], "skills": [], "history": []}  # type: dict[str, list[Message]]
+        for i, m in enumerate(messages):
+            if i == 0:
+                sections["system"].append(m)
+            elif m.kind == "agents_md":
+                sections["agents_md"].append(m)
+            elif m.kind == "skill":
+                sections["skills"].append(m)
+            else:
+                sections["history"].append(m)  # история и блок env
+        result = {name: estimate(to_openai_messages(msgs)) if msgs else 0 for name, msgs in sections.items()}
+        result["tools"] = estimate(to_openai_tools(self.registry.specs()))
+        result["total"] = sum(result.values())
+        result["window"] = self.settings.llm.context_window
+        return result

@@ -1,18 +1,26 @@
-"""ContextBuilder: из чего состоит запрос к модели. Базовая версия CORE-03: системный промпт + история.
+"""ContextBuilder: из чего и в каком порядке собирается запрос к модели (CORE-05).
 
-CORE-05 расширит порядок: system → AGENTS.md → индекс скиллов → история (summary первой) →
-env (дата и факты памяти) → последнее user-сообщение.
+Порядок — от самого стабильного к самому изменчивому, чтобы провайдер кэшировал префикс:
+  (1) system — системный промпт
+  (2) system kind=agents_md — корневой AGENTS.md рабочей папки
+  (3) system kind=skill — индекс навыков (CORE-06)
+  (4) история сессии, summary первой
+  (5) system kind=env — текущие дата/время и факты памяти; ставится перед последним user
+  (6) последнее user-сообщение (и ответы текущей задачи после него)
+Блоки 1–3 и 5 собираются заново при каждом вызове и в БД не пишутся.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from assistant.config import Settings
 from assistant.contracts import MemoryItem, Message, Task, utcnow
 
+from . import agents_md
 from .prompts import system_prompt
 
 
@@ -21,14 +29,26 @@ class ContextBuilder:
         self.settings = settings
         self._now = now
 
-    def today(self) -> str:
-        """Дата в часовом поясе владельца. Только дата, без времени — чтобы префикс не менялся между шагами."""
-        local = self._now().astimezone(ZoneInfo(self.settings.owner.timezone))
-        return local.strftime("%Y-%m-%d")
+    def workspace(self, user_id: str) -> Path:
+        return (self.settings.workspace_root / user_id).resolve()
 
     def system_message(self) -> Message:
-        text = system_prompt(self.settings.app.name, self.today(), self.settings.owner.timezone)
-        return Message(role="system", content=text)
+        return Message(role="system", content=system_prompt(self.settings.app.name))
+
+    def agents_md_message(self, user_id: str) -> Message | None:
+        text = agents_md.load_root(self.workspace(user_id))
+        if not text:
+            return None
+        return Message(role="system", kind="agents_md", content=f"Инструкции проекта (AGENTS.md):\n{text}")
+
+    def env_message(self, memory_items: list[MemoryItem] | None) -> Message:
+        tz = self.settings.owner.timezone
+        local = self._now().astimezone(ZoneInfo(tz))
+        text = f"Сейчас: {local:%Y-%m-%d %H:%M}, {tz}."
+        if memory_items:
+            facts = "\n".join(f"– {item.text} (id {item.id})" for item in memory_items)
+            text += f"\nФакты о владельце из памяти:\n{facts}"
+        return Message(role="system", kind="env", content=text)
 
     def build(
         self,
@@ -37,5 +57,22 @@ class ContextBuilder:
         memory_items: list[MemoryItem] | None = None,
         skills_index: str | None = None,
     ) -> list[Message]:
-        """Сообщения для модели. memory_items и skills_index начнёт использовать CORE-05/06."""
-        return [self.system_message(), *history]
+        prefix = [self.system_message()]
+        agents = self.agents_md_message(task.user_id)
+        if agents:
+            prefix.append(agents)
+        if skills_index:
+            prefix.append(Message(role="system", kind="skill", content=skills_index))
+
+        env = self.env_message(memory_items)
+        last_user = next(
+            (
+                i
+                for i in range(len(history) - 1, -1, -1)
+                if history[i].role == "user" and history[i].kind == "normal"
+            ),
+            None,
+        )
+        if last_user is None:
+            return [*prefix, *history, env]
+        return [*prefix, *history[:last_user], env, *history[last_user:]]

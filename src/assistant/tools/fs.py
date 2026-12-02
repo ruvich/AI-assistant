@@ -13,6 +13,7 @@ from typing import Any
 import pathspec
 
 from assistant.contracts import ToolContext, ToolResult, ToolSpec
+from assistant.core import agents_md
 
 BINARY_SNIFF_BYTES = 8192
 TREE_MAX_LINES = 500
@@ -109,11 +110,23 @@ class _FsTool:
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            return self._run(args, ctx)
+            result = self._run(args, ctx)
         except FsError as exc:
             return ToolResult(ok=False, content=str(exc))
         except PermissionError:
             return ToolResult(ok=False, content="Нет прав доступа к файлу или папке")
+        return self._with_agents_md(result, ctx)
+
+    @staticmethod
+    def _with_agents_md(result: ToolResult, ctx: ToolContext) -> ToolResult:
+        """Первое касание папки с вложенным AGENTS.md — дописываем её инструкции к результату (CORE-05)."""
+        relative = result.data.get("path")
+        if not result.ok or not relative:
+            return result
+        blocks = agents_md.blocks_for(ctx.workspace, ctx.workspace / relative)
+        if not blocks:
+            return result
+        return result.model_copy(update={"content": f"{result.content}\n\n{blocks}"})
 
     def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         raise NotImplementedError
