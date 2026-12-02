@@ -1,0 +1,285 @@
+"""Цикл агента с нативным tool calling — реализация AgentRunner.
+
+Шаг цикла: собрать контекст → потоковый вызов модели → если модель позвала инструменты,
+выполнить их по порядку и вернуть результаты → повторить. Без tool_calls — финальный ответ.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable
+from typing import Any
+
+from assistant.config import Settings
+from assistant.contracts import (
+    AgentEvent,
+    ApproveFn,
+    EmitFn,
+    EventType,
+    ExecutorFactory,
+    FinalResult,
+    LLMClient,
+    LLMDone,
+    LLMError,
+    LongTermMemory,
+    Message,
+    SessionStore,
+    Task,
+    TaskCancelled,
+    TextDelta,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+    Usage,
+)
+from assistant.llm.client import to_openai_messages, to_openai_tools
+from assistant.observability.tracing import span
+from assistant.tools.registry import ToolRegistry
+
+from .context import ContextBuilder
+
+PREVIEW_LIMIT = 300
+APPROVE_ARGS_LIMIT = 120
+DENIED_TEXT = "Владелец отклонил действие. Не повторяй его без новой просьбы."
+CANCELLED_TEXT = "Задача отменена владельцем, инструмент не выполнен."
+
+
+def truncate_output(text: str, limit: int) -> str:
+    """Первые 70 % + последние 30 % лимита с маркером посередине."""
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.7)
+    tail = limit - head
+    cut = len(text) - head - tail
+    return f"{text[:head]}\n[… обрезано {cut} символов …]\n{text[-tail:] if tail else ''}"
+
+
+def short_json(args: dict[str, Any], limit: int = APPROVE_ARGS_LIMIT) -> str:
+    text = json.dumps(args, ensure_ascii=False)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+class Agent:
+    """AgentRunner: run_task вызывает воркер SRV-03, compact и context_breakdown — HTTP API SRV-04."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        registry: ToolRegistry,
+        sessions: SessionStore,
+        executors: ExecutorFactory,
+        settings: Settings,
+        memory: LongTermMemory | None = None,
+        skills: Any | None = None,  # SkillRegistry из CORE-06
+        context: ContextBuilder | None = None,
+    ) -> None:
+        self.llm = llm
+        self.registry = registry
+        self.sessions = sessions
+        self.executors = executors
+        self.settings = settings
+        self.memory = memory
+        self.skills = skills
+        self.context = context or ContextBuilder(settings)
+        self.tool_timeout_s: float = settings.sandbox.max_timeout_s + 30
+
+    # ---------- Основной цикл ----------
+
+    async def run_task(
+        self, task: Task, emit: EmitFn, approve: ApproveFn, cancel: asyncio.Event
+    ) -> FinalResult:
+        async def send(type_: EventType, data: dict[str, Any]) -> None:
+            await emit(
+                AgentEvent(
+                    type=type_, user_id=task.user_id, session_id=task.session_id, task_id=task.id, data=data
+                )
+            )
+
+        max_steps = self.settings.agent.max_steps
+        attrs = {"session.id": task.session_id, "user.id": task.user_id, "input.value": task.text}
+        async with span("agent.task", "AGENT", attrs) as task_span:
+            # Шаг 0: рабочая папка, песочница, контекст инструментов, сохранение user-сообщения
+            if cancel.is_set():
+                raise TaskCancelled(task.id)
+            workspace = (self.settings.workspace_root / task.user_id).resolve()
+            workspace.mkdir(parents=True, exist_ok=True)
+            executor = await self.executors.for_session(task.user_id, task.session_id)
+            ctx = ToolContext(
+                user_id=task.user_id,
+                session_id=task.session_id,
+                task_id=task.id,
+                workspace=workspace,
+                executor=executor,
+                approve=approve,
+                emit=emit,
+            )
+            await self.sessions.append(task.session_id, [Message(role="user", content=task.text)])
+
+            usage = Usage()
+            final_text: str | None = None
+            step = 0
+            while step < max_steps:
+                step += 1
+                if cancel.is_set():
+                    raise TaskCancelled(task.id)
+                async with span("agent.step", "CHAIN", {"step": step}):
+                    history = await self.sessions.load_history(task.session_id)
+                    messages = self.context.build(task, history)
+                    done = await self._call_model(task, messages, cancel, send)
+                    usage = usage.add(done.usage)
+                    reply = done.message.model_copy(update={"role": "assistant", "kind": "normal"})
+                    await self.sessions.append(task.session_id, [reply])
+
+                    if not reply.tool_calls:
+                        final_text = reply.content or ""
+                        break
+                    await self._run_tool_calls(task, reply.tool_calls, ctx, approve, cancel, send)
+
+            if final_text is None:
+                final_text = f"Остановлено: достигнут лимит шагов ({max_steps})"
+            task_span.set_attribute("output.value", final_text)
+            await send("final", {"text": final_text, "usage": usage.model_dump(), "steps": step})
+            return FinalResult(text=final_text, usage=usage, steps=step)
+
+    async def _call_model(
+        self, task: Task, messages: list[Message], cancel: asyncio.Event, send: Any
+    ) -> LLMDone:
+        tools = self.registry.specs() or None
+        trace_meta = {"session_id": task.session_id, "task_id": task.id}
+        done: LLMDone | None = None
+        async for event in self.llm.stream(messages, tools=tools, model="main", trace_meta=trace_meta):
+            if cancel.is_set():
+                raise TaskCancelled(task.id)
+            if isinstance(event, TextDelta):
+                await send("text_delta", {"text": event.text})
+            else:
+                done = event
+        if done is None:
+            raise LLMError("Модель не вернула финальный ответ")
+        return done
+
+    async def _run_tool_calls(
+        self,
+        task: Task,
+        calls: list[ToolCall],
+        ctx: ToolContext,
+        approve: ApproveFn,
+        cancel: asyncio.Event,
+        send: Any,
+    ) -> None:
+        limit = self.settings.agent.tool_output_limit
+        for index, call in enumerate(calls):
+            if cancel.is_set():
+                await self._close_cancelled(task, calls[index:])
+                raise TaskCancelled(task.id)
+            await send("tool_started", {"call_id": call.id, "name": call.name, "arguments": call.arguments})
+            try:
+                result = await self._run_tool(call, ctx, approve, cancel)
+            except TaskCancelled:
+                await self._close_cancelled(task, calls[index:])
+                raise
+            content = truncate_output(result.content, limit)
+            tool_msg = Message(role="tool", tool_call_id=call.id, name=call.name, content=content)
+            await self.sessions.append(task.session_id, [tool_msg])
+            await send(
+                "tool_finished",
+                {"call_id": call.id, "name": call.name, "ok": result.ok, "preview": content[:PREVIEW_LIMIT]},
+            )
+
+    async def _close_cancelled(self, task: Task, calls: list[ToolCall]) -> None:
+        """На каждый tool_call должен быть ответ role=tool, иначе следующий запрос к модели не пройдёт."""
+        msgs = [Message(role="tool", tool_call_id=c.id, name=c.name, content=CANCELLED_TEXT) for c in calls]
+        if msgs:
+            await self.sessions.append(task.session_id, msgs)
+
+    # ---------- Один инструмент ----------
+
+    async def _run_tool(
+        self, call: ToolCall, ctx: ToolContext, approve: ApproveFn, cancel: asyncio.Event
+    ) -> ToolResult:
+        async with span(
+            "tool.run", "TOOL", {"name": call.name, "input.value": short_json(call.arguments, 2000)}
+        ) as sp:
+            result = await self._execute(call, ctx, approve, cancel)
+            sp.set_attributes({"ok": result.ok, "output.value": result.content[:PREVIEW_LIMIT]})
+            return result
+
+    async def _execute(
+        self, call: ToolCall, ctx: ToolContext, approve: ApproveFn, cancel: asyncio.Event
+    ) -> ToolResult:
+        tool = self.registry.get(call.name)
+        if tool is None:
+            available = ", ".join(self.registry.names()) or "нет"
+            return ToolResult(
+                ok=False, content=f"Ошибка: инструмент {call.name} не найден. Доступные: {available}"
+            )
+        args = call.arguments
+        if "__raw__" in args:
+            return ToolResult(
+                ok=False,
+                content="Ошибка: аргументы не являются валидным JSON. Повтори вызов с JSON-объектом.",
+            )
+        errors = self.registry.validate(call.name, args)
+        if errors:
+            return ToolResult(ok=False, content=f"Ошибка в аргументах {call.name}: " + "; ".join(errors))
+
+        try:
+            if tool.spec.destructive:
+                allowed = await self._cancellable(approve(f"{call.name}: {short_json(args)}", args), cancel)
+                if not allowed:
+                    return ToolResult(ok=False, content=DENIED_TEXT)
+            return await self._cancellable(
+                asyncio.wait_for(tool.run(args, ctx), timeout=self.tool_timeout_s), cancel
+            )
+        except TaskCancelled:
+            raise
+        except TimeoutError:
+            return ToolResult(
+                ok=False, content=f"Ошибка: TimeoutError: инструмент не ответил за {self.tool_timeout_s:g} с"
+            )
+        except Exception as exc:  # noqa: BLE001 — по тикету любой сбой инструмента не должен ронять цикл
+            return ToolResult(ok=False, content=f"Ошибка: {type(exc).__name__}: {exc}")
+
+    async def _cancellable(self, aw: Awaitable[Any], cancel: asyncio.Event) -> Any:
+        """Ждёт aw, но прерывает его, если владелец отменил задачу."""
+        job = asyncio.ensure_future(aw)
+        stopper = asyncio.ensure_future(cancel.wait())
+        try:
+            await asyncio.wait({job, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:  # отменили саму задачу asyncio — не оставляем инструмент работать в фоне
+            job.cancel()
+            raise
+        finally:
+            stopper.cancel()
+        if job.done():
+            return job.result()
+        job.cancel()
+        raise TaskCancelled()
+
+    # ---------- Для API ----------
+
+    async def compact(self, session_id: str) -> dict[str, int]:
+        raise NotImplementedError("Сжатие истории появится в CORE-07")
+
+    async def context_breakdown(self, session_id: str) -> dict[str, int]:
+        """Временная оценка len(json) / 4; точный подсчёт tiktoken — CORE-07."""
+        if await self.sessions.get(session_id) is None:
+            raise KeyError(f"Session not found: {session_id}")
+        history = await self.sessions.load_history(session_id)
+
+        def estimate(obj: Any) -> int:
+            return len(json.dumps(obj, ensure_ascii=False)) // 4
+
+        system = estimate(to_openai_messages([self.context.system_message()]))
+        tools = estimate(to_openai_tools(self.registry.specs()))
+        hist = estimate(to_openai_messages(history))
+        return {
+            "system": system,
+            "tools": tools,
+            "agents_md": 0,
+            "skills": 0,
+            "history": hist,
+            "total": system + tools + hist,
+            "window": self.settings.llm.context_window,
+        }
