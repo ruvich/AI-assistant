@@ -122,8 +122,10 @@
 - **Как вызывать:**
   ```python
   async def approve(summary: str, details: dict) -> bool:
-      return await approvals.request(task.user_id, task.id, summary, details,
-                                     timeout_s=settings.agent.approval_timeout_s)
+      return await approvals.request(
+          task.user_id, task.id, summary, details, timeout_s=settings.agent.approval_timeout_s
+      )
+
 
   result = await agent.run_task(task, emit=bus.publish, approve=approve, cancel=cancel_event)
   ```
@@ -148,16 +150,18 @@
   from assistant.tools.registry import ToolRegistry
   from assistant.tools.skill_tool import LoadSkillTool
 
-  llm = HttpLLMClient(settings)                     # пункт 3
+  llm = HttpLLMClient(settings)  # пункт 3
   skills = SkillRegistry(settings.skills_dirs)
   registry = ToolRegistry()
 
+
   def build_tools(app) -> None:
-      for tool in fs_tools():                       # файлы (CORE-04)
+      for tool in fs_tools():  # файлы (CORE-04)
           registry.register(tool)
-      registry.register(LoadSkillTool(skills))      # навыки (CORE-06)
+      registry.register(LoadSkillTool(skills))  # навыки (CORE-06)
       # каждый владелец добавляет свою строку: run_shell (PLAT-04), remember/recall/forget (SRV-07),
       # web_search (INT-03), github_* (INT-04), reminder_* (INT-05), calendar_* (INT-06), schedule_get (INT-07)
+
 
   agent = Agent(llm, registry, sessions, executors, settings, memory=memory, skills=skills)
   ```
