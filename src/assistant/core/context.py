@@ -5,7 +5,8 @@
   (2) system kind=agents_md — корневой AGENTS.md рабочей папки
   (3) system kind=skill — индекс навыков (CORE-06)
   (4) история сессии, summary первой
-  (5) system kind=env — текущие дата/время и факты памяти; ставится перед последним user
+  (5) system kind=skill — тело навыка при ручном вызове /<name> (CORE-06), если был;
+      system kind=env — текущие дата/время и факты памяти; оба ставятся перед последним user
   (6) последнее user-сообщение (и ответы текущей задачи после него)
 Блоки 1–3 и 5 собираются заново при каждом вызове и в БД не пишутся.
 """
@@ -56,7 +57,10 @@ class ContextBuilder:
         history: list[Message],
         memory_items: list[MemoryItem] | None = None,
         skills_index: str | None = None,
+        *,
+        pinned_skill: Message | None = None,
     ) -> list[Message]:
+        """pinned_skill — тело навыка, вызванного владельцем вручную (/hello …): ставится перед user."""
         prefix = [self.system_message()]
         agents = self.agents_md_message(task.user_id)
         if agents:
@@ -64,7 +68,11 @@ class ContextBuilder:
         if skills_index:
             prefix.append(Message(role="system", kind="skill", content=skills_index))
 
-        env = self.env_message(memory_items)
+        before_user = (
+            [pinned_skill, self.env_message(memory_items)]
+            if pinned_skill
+            else [self.env_message(memory_items)]
+        )
         last_user = next(
             (
                 i
@@ -74,5 +82,5 @@ class ContextBuilder:
             None,
         )
         if last_user is None:
-            return [*prefix, *history, env]
-        return [*prefix, *history[:last_user], env, *history[last_user:]]
+            return [*prefix, *history, *before_user]
+        return [*prefix, *history[:last_user], *before_user, *history[last_user:]]

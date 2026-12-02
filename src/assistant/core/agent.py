@@ -41,6 +41,7 @@ from assistant.tools.registry import ToolRegistry
 
 from . import agents_md
 from .context import ContextBuilder
+from .skills import SkillRegistry, parse_command
 
 log = get_logger(__name__)
 
@@ -76,7 +77,7 @@ class Agent:
         executors: ExecutorFactory,
         settings: Settings,
         memory: LongTermMemory | None = None,
-        skills: Any | None = None,  # SkillRegistry из CORE-06
+        skills: SkillRegistry | None = None,
         context: ContextBuilder | None = None,
     ) -> None:
         self.llm = llm
@@ -121,8 +122,9 @@ class Agent:
                 approve=approve,
                 emit=emit,
             )
-            await self.sessions.append(task.session_id, [Message(role="user", content=task.text)])
-            memory_items = await self._recall(task)
+            user_text, pinned_skill = self._manual_skill(task.text)
+            await self.sessions.append(task.session_id, [Message(role="user", content=user_text)])
+            memory_items = await self._recall(task, user_text)
             seen = self._agents_md_seen.setdefault(task.session_id, set())
 
             usage = Usage()
@@ -134,7 +136,9 @@ class Agent:
                     raise TaskCancelled(task.id)
                 async with span("agent.step", "CHAIN", {"step": step}):
                     history = await self.sessions.load_history(task.session_id)
-                    messages = self.context.build(task, history, memory_items, self._skills_index())
+                    messages = self.context.build(
+                        task, history, memory_items, self._skills_index(), pinned_skill=pinned_skill
+                    )
                     done = await self._call_model(task, messages, cancel, send)
                     usage = usage.add(done.usage)
                     reply = done.message.model_copy(update={"role": "assistant", "kind": "normal"})
@@ -152,12 +156,30 @@ class Agent:
             await send("final", {"text": final_text, "usage": usage.model_dump(), "steps": step})
             return FinalResult(text=final_text, usage=usage, steps=step)
 
-    async def _recall(self, task: Task) -> list[MemoryItem]:
+    def _manual_skill(self, text: str) -> tuple[str, Message | None]:
+        """«/hello привет» и навык hello существует → ("привет", тело навыка kind=skill).
+        Иначе текст как есть. Команды каналов (/new, /resume …) сюда не доходят — их обрабатывают каналы."""
+        command = parse_command(text)
+        get = getattr(self.skills, "get", None)
+        if command is None or not callable(get):
+            return text, None
+        name, rest = command
+        skill = get(name)
+        if skill is None:
+            return text, None
+        pinned = Message(
+            role="system",
+            kind="skill",
+            content=f"Владелец вызвал навык {name}. Выполни задачу по этой инструкции:\n{skill.body}",
+        )
+        return (rest or text), pinned
+
+    async def _recall(self, task: Task, query: str) -> list[MemoryItem]:
         """Факты о владельце для блока env. Память необязательна: сбой не должен ронять задачу."""
         if self.memory is None:
             return []
         try:
-            return await self.memory.recall(task.user_id, task.text, k=self.settings.agent.memory_recall_k)
+            return await self.memory.recall(task.user_id, query, k=self.settings.agent.memory_recall_k)
         except Exception as exc:  # noqa: BLE001
             log.warning("memory.recall_failed", error=f"{type(exc).__name__}: {exc}", task_id=task.id)
             return []
