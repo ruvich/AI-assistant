@@ -1,0 +1,60 @@
+app:
+  name: "Ассистент"        # название проекта: показывается в шапке CLI и в Telegram
+
+owner:
+  user_id: owner
+  timezone: Asia/Tomsk
+
+llm:
+  base_url: http://127.0.0.1:4000/v1
+  main_model: main           # алиасы из infra/litellm/config.yaml
+  cheap_model: cheap
+  embed_model: embed
+  embed_dim: 1536
+  context_window: 128000     # окно модели main в токенах
+  compaction_threshold: 0.75
+  request_timeout_s: 120
+
+agent:
+  max_steps: 30
+  tool_output_limit: 20000   # символов
+  keep_last_messages: 8      # сколько последних сообщений не сжимать
+  memory_recall_k: 5
+  approval_timeout_s: 300
+
+workspace_root: ./data/workspaces
+skills_dirs: [./skills]
+
+sandbox:
+  mode: docker               # docker | local
+  image: assistant-sandbox:latest
+  memory: 1g
+  cpus: "1.0"
+  pids_limit: 256
+  default_timeout_s: 60
+  max_timeout_s: 600
+  local_shell: pwsh          # для mode=local: pwsh (Windows) | zsh (macOS)
+
+mcp_servers:
+  - name: demo
+    transport: stdio
+    command: ["uv", "run", "python", "scripts/mcp_test_server.py", "--stdio"]
+  - name: demo_http
+    transport: http
+    url: http://127.0.0.1:8931/mcp
+
+integrations:
+  github_default_repo: your-org/assistant-playground
+  caldav_calendar: "Ассистент"
+  external_calendars:
+    - name: Расписание
+      url_env: SCHEDULE_ICS_URL
+
+observability:
+  otlp_endpoint: http://127.0.0.1:6006/v1/traces
+  log_file: ./data/logs/assistant.jsonl
+  service_name: assistant
+
+server:
+  host: 127.0.0.1
+  port: 8787
