@@ -255,7 +255,7 @@ async def test_agent_hierarchy_in_loop(ws: Path, settings: Settings) -> None:
     assert prefix(llm.calls[0][0]) == prefix(llm.calls[3][0])
 
     agent.reset_agents_md(sid)  # после compaction блоки снова показываются
-    assert agent._agents_md_seen.get(sid) is None
+    assert agent._agents_md_seen.get(sid) == set()
 
 
 async def test_agent_recalls_memory_once(ws: Path, settings: Settings) -> None:

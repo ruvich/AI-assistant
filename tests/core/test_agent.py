@@ -336,8 +336,8 @@ async def test_context_breakdown_and_compact(tmp_path: Path) -> None:
     assert breakdown["window"] == 128000
     with pytest.raises(KeyError):
         await h.agent.context_breakdown("s_missing")
-    with pytest.raises(NotImplementedError):
-        await h.agent.compact(task.session_id)
+    result = await h.agent.compact(task.session_id)  # 2 сообщения — сжимать нечего
+    assert result["before"] == result["after"] > 0
 
 
 async def test_real_fs_tools_create_and_read(tmp_path: Path) -> None:

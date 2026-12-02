@@ -34,13 +34,13 @@ from assistant.contracts import (
     ToolResult,
     Usage,
 )
-from assistant.llm.client import to_openai_messages, to_openai_tools
 from assistant.observability.logging import get_logger
 from assistant.observability.tracing import span
 from assistant.tools.registry import ToolRegistry
 
-from . import agents_md
-from .context import ContextBuilder
+from . import agents_md, tokens
+from .compaction import compact_history
+from .context import ContextBuilder, truncate_middle
 from .skills import SkillRegistry, parse_command
 
 log = get_logger(__name__)
@@ -51,14 +51,7 @@ DENIED_TEXT = "Владелец отклонил действие. Не повт
 CANCELLED_TEXT = "Задача отменена владельцем, инструмент не выполнен."
 
 
-def truncate_output(text: str, limit: int) -> str:
-    """Первые 70 % + последние 30 % лимита с маркером посередине."""
-    if len(text) <= limit:
-        return text
-    head = int(limit * 0.7)
-    tail = limit - head
-    cut = len(text) - head - tail
-    return f"{text[:head]}\n[… обрезано {cut} символов …]\n{text[-tail:] if tail else ''}"
+truncate_output = truncate_middle  # обрезка результата инструмента до agent.tool_output_limit
 
 
 def short_json(args: dict[str, Any], limit: int = APPROVE_ARGS_LIMIT) -> str:
@@ -135,10 +128,7 @@ class Agent:
                 if cancel.is_set():
                     raise TaskCancelled(task.id)
                 async with span("agent.step", "CHAIN", {"step": step}):
-                    history = await self.sessions.load_history(task.session_id)
-                    messages = self.context.build(
-                        task, history, memory_items, self._skills_index(), pinned_skill=pinned_skill
-                    )
+                    messages = await self._prepare_context(task, user_text, memory_items, pinned_skill, send)
                     done = await self._call_model(task, messages, cancel, send)
                     usage = usage.add(done.usage)
                     reply = done.message.model_copy(update={"role": "assistant", "kind": "normal"})
@@ -155,6 +145,49 @@ class Agent:
             task_span.set_attribute("output.value", final_text)
             await send("final", {"text": final_text, "usage": usage.model_dump(), "steps": step})
             return FinalResult(text=final_text, usage=usage, steps=step)
+
+    async def _prepare_context(
+        self,
+        task: Task,
+        user_text: str,
+        memory_items: list[MemoryItem],
+        pinned_skill: Message | None,
+        send: Any,
+    ) -> list[Message]:
+        """Контекст для очередного вызова модели; при превышении порога окна — сначала compaction (CORE-07)."""
+
+        async def build() -> list[Message]:
+            history = await self.sessions.load_history(task.session_id)
+            return self.context.build(
+                task, history, memory_items, self._skills_index(), pinned_skill=pinned_skill
+            )
+
+        messages = await build()
+        before = tokens.count(messages, self.registry.specs())
+        if before <= self._compaction_limit():
+            return messages
+        compacted = await compact_history(
+            self.sessions,
+            self.llm,
+            task.session_id,
+            self.settings.agent.keep_last_messages,
+            current_request=user_text,
+        )
+        if not compacted:
+            return messages  # сжимать нечего — идём с тем, что есть
+        self.reset_agents_md(task.session_id)
+        messages = await build()
+        after = tokens.count(messages, self.registry.specs())
+        log.info("context.compacted", session_id=task.session_id, before=before, after=after)
+        await send(
+            "notification",
+            {"text": f"Контекст сжат: было {before}, стало {after} токенов", "source": "system"},
+        )
+        return messages
+
+    def _compaction_limit(self) -> float:
+        llm = self.settings.llm
+        return llm.compaction_threshold * llm.context_window
 
     def _manual_skill(self, text: str) -> tuple[str, Message | None]:
         """«/hello привет» и навык hello существует → ("привет", тело навыка kind=skill).
@@ -190,8 +223,11 @@ class Agent:
         return index_text() if callable(index_text) else None
 
     def reset_agents_md(self, session_id: str) -> None:
-        """После compaction вложенные AGENTS.md снова нужно показать модели (CORE-07 вызывает это)."""
-        self._agents_md_seen.pop(session_id, None)
+        """После compaction вложенные AGENTS.md снова нужно показать модели: их блоки ушли в конспект.
+        Набор очищается на месте — его держит и выполняющаяся задача."""
+        seen = self._agents_md_seen.get(session_id)
+        if seen is not None:
+            seen.clear()
 
     async def _call_model(
         self, task: Task, messages: list[Message], cancel: asyncio.Event, send: Any
@@ -310,21 +346,27 @@ class Agent:
 
     # ---------- Для API ----------
 
-    async def compact(self, session_id: str) -> dict[str, int]:
-        raise NotImplementedError("Сжатие истории появится в CORE-07")
-
-    async def context_breakdown(self, session_id: str) -> dict[str, int]:
-        """Временная оценка len(json) / 4; точный подсчёт tiktoken — CORE-07."""
+    async def _session_context(self, session_id: str) -> list[Message]:
+        """Контекст сессии в том виде, в каком его увидела бы модель (для /context и /compact)."""
         info = await self.sessions.get(session_id)
         if info is None:
             raise KeyError(f"Session not found: {session_id}")
         history = await self.sessions.load_history(session_id)
         probe = Task(id="-", user_id=info.user_id, session_id=session_id, channel=info.channel, text="")
-        messages = self.context.build(probe, history, None, self._skills_index())
+        return self.context.build(probe, history, None, self._skills_index())
 
-        def estimate(obj: Any) -> int:
-            return len(json.dumps(obj, ensure_ascii=False)) // 4
+    async def compact(self, session_id: str) -> dict[str, int]:
+        """Ручное сжатие (/compact). Сжимать нечего — before == after. Занятость сессии задачей проверяет API (409)."""
+        specs = self.registry.specs()
+        before = tokens.count(await self._session_context(session_id), specs)
+        if await compact_history(self.sessions, self.llm, session_id, self.settings.agent.keep_last_messages):
+            self.reset_agents_md(session_id)
+        after = tokens.count(await self._session_context(session_id), specs)
+        return {"before": before, "after": after}
 
+    async def context_breakdown(self, session_id: str) -> dict[str, int]:
+        """Токены контекста по разделам (tiktoken o200k_base) + total и window."""
+        messages = await self._session_context(session_id)
         sections = {"system": [], "agents_md": [], "skills": [], "history": []}  # type: dict[str, list[Message]]
         for i, m in enumerate(messages):
             if i == 0:
@@ -335,8 +377,8 @@ class Agent:
                 sections["skills"].append(m)
             else:
                 sections["history"].append(m)  # история и блок env
-        result = {name: estimate(to_openai_messages(msgs)) if msgs else 0 for name, msgs in sections.items()}
-        result["tools"] = estimate(to_openai_tools(self.registry.specs()))
+        result = {name: tokens.count(msgs) for name, msgs in sections.items()}
+        result["tools"] = tokens.count_tools(self.registry.specs())
         result["total"] = sum(result.values())
         result["window"] = self.settings.llm.context_window
         return result

@@ -24,6 +24,34 @@ from assistant.contracts import MemoryItem, Message, Task, utcnow
 from . import agents_md
 from .prompts import system_prompt
 
+OLD_TOOL_RESULT_LIMIT = 2000  # символов для результатов инструментов старше двух последних шагов
+KEEP_FULL_STEPS = 2
+
+
+def truncate_middle(text: str, limit: int) -> str:
+    """Первые 70 % + последние 30 % лимита с маркером посередине."""
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.7)
+    tail = limit - head
+    cut = len(text) - head - tail
+    return f"{text[:head]}\n[… обрезано {cut} символов …]\n{text[-tail:] if tail else ''}"
+
+
+def shrink_old_tool_results(history: list[Message]) -> list[Message]:
+    """Результаты инструментов старше двух последних шагов урезаются до 2000 символов (только в контексте, не в БД).
+    Шаг — ответ assistant с tool_calls и следующие за ним tool-ответы."""
+    step_starts = [i for i, m in enumerate(history) if m.role == "assistant" and m.tool_calls]
+    if len(step_starts) <= KEEP_FULL_STEPS:
+        return history
+    boundary = step_starts[-KEEP_FULL_STEPS]
+    return [
+        m.model_copy(update={"content": truncate_middle(m.content, OLD_TOOL_RESULT_LIMIT)})
+        if i < boundary and m.role == "tool" and m.content and len(m.content) > OLD_TOOL_RESULT_LIMIT
+        else m
+        for i, m in enumerate(history)
+    ]
+
 
 class ContextBuilder:
     def __init__(self, settings: Settings, now: Callable[[], datetime] = utcnow) -> None:
@@ -61,6 +89,7 @@ class ContextBuilder:
         pinned_skill: Message | None = None,
     ) -> list[Message]:
         """pinned_skill — тело навыка, вызванного владельцем вручную (/hello …): ставится перед user."""
+        history = shrink_old_tool_results(history)
         prefix = [self.system_message()]
         agents = self.agents_md_message(task.user_id)
         if agents:
