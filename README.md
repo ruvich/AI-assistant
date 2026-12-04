@@ -69,6 +69,73 @@ uv run python scripts/create_keys.py
 - Если `qwen3:4b` ещё не загружена, а `qwen3:0.6b` уже есть, запрос к `main` позволяет проверить
   переход на `main-fallback`.
 
+## Наблюдаемость и расходы
+
+- [Phoenix](http://127.0.0.1:6006) показывает трассировки запросов модели.
+- В [LiteLLM Admin UI](http://127.0.0.1:4000/ui) откройте **Usage**. Там можно посмотреть расходы за
+  выбранный период по датам, моделям и виртуальным ключам. Логин `admin`, пароль — значение
+  `LITELLM_MASTER_KEY` из `.env`. [Документация LiteLLM](https://docs.litellm.ai/docs/proxy/cost_tracking)
+
+Если веб-интерфейс недоступен, запустите из корня проекта:
+
+```powershell
+uv run python scripts/usage_report.py --days 7
+```
+
+Отчёт за календарные дни UTC, включая сегодня, показывает число запросов, токены и сумму в USD
+по дню и модели из таблицы `LiteLLM_SpendLogs` базы `litellm`. Для Compose-адреса `postgres` скрипт
+подключается через `127.0.0.1` и `POSTGRES_PORT` из `.env`. Для отдельной базы или подключения с
+учётной записью только для чтения задайте `LITELLM_REPORT_DATABASE_URL`.
+
+### Проверка бюджета на локальном стенде
+
+Обычные алиасы Ollama имеют нулевую стоимость. На тестовом стенде добавьте в `model_list` файла
+`infra/litellm/config.yaml` отдельный алиас с условной ценой. Стоимость учитывается только внутри
+LiteLLM. [Настройка тарифов](https://docs.litellm.ai/docs/proxy/custom_pricing)
+
+```yaml
+  - model_name: budget-check
+    litellm_params:
+      model: ollama_chat/qwen3:0.6b
+      api_base: http://host.docker.internal:11434
+    model_info:
+      input_cost_per_token: 0.0005
+      output_cost_per_token: 0.0005
+```
+
+1. Перезапустите LiteLLM на тестовом стенде командой `docker compose restart litellm`.
+2. В разделе **Virtual Keys** создайте одноразовый ключ с доступом только к `budget-check`.
+   В **Budget Settings** задайте **Max Budget (USD)** равным `0.01` и оставьте расход на нуле.
+   Через API этому соответствует `POST /key/generate` с `max_budget: 0.01` и `models: ["budget-check"]`.
+   [Бюджеты виртуальных ключей](https://docs.litellm.ai/docs/proxy/key_budgets)
+3. В PowerShell 7 подставьте новый ключ локально в `$probeKey` и отправляйте запросы, пока шлюз
+   не вернёт ошибку бюджета. Между запросами дайте LiteLLM несколько секунд на обновление расхода.
+
+   ```powershell
+   $headers = @{ Authorization = "Bearer $probeKey" }
+   $body = @{
+       model = 'budget-check'
+       messages = @(@{ role = 'user'; content = 'Reply only OK. This local request checks the disposable key budget. /no_think' })
+       max_tokens = 12
+   } | ConvertTo-Json -Depth 4
+   Invoke-RestMethod http://127.0.0.1:4000/v1/chat/completions -Method Post `
+       -Headers $headers -ContentType 'application/json' -Body $body
+   ```
+
+4. Убедитесь, что был хотя бы один успешный запрос, в **Usage** появился расход, а следующая
+   попытка завершилась ошибкой с `Budget exceeded`. Для проверки диагностической команды ассистента
+   запустите в PowerShell со следующими переменными. После проверки закройте этот терминал.
+
+   ```powershell
+   $env:ASSISTANT_LLM_KEY = $probeKey
+   $env:ASSISTANT__LLM__MAIN_MODEL = 'budget-check'
+   uv run python -m assistant.llm.client "Проверка лимита"
+   ```
+
+   Команда должна показать ошибку шлюза о бюджете и вернуть ненулевой код. Пользовательское сообщение
+   в основном CLI относится к `SRV-08`.
+5. Удалите одноразовый ключ и тестовый алиас, затем перезапустите LiteLLM на тестовом стенде.
+
 ## Разработка
 
 ```bash
