@@ -11,7 +11,7 @@ llm:
   cheap_model: cheap
   embed_model: embed
   embed_dim: 1536
-  context_window: 128000     # окно модели main в токенах
+  context_window: 8192       # окно контекста Ollama в токенах
   compaction_threshold: 0.75
   request_timeout_s: 120
 

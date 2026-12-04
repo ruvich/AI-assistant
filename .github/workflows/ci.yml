@@ -38,6 +38,50 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: no-direct-calls
+        shell: bash
+        run: |
+          if git grep -nEi 'api[.]openai[.]com|api[.]anthropic[.]com' -- src/; then
+            echo "Call model providers through LiteLLM."
+            exit 1
+          elif [ "$?" -ne 1 ]; then
+            exit 1
+          fi
+          uv run python - <<'PY'
+          import ast
+          import re
+          import tomllib
+          from pathlib import Path
+
+          providers = {"openai", "anthropic"}
+          violations = []
+          for path in Path("src").rglob("*.py"):
+              for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                  if isinstance(node, ast.Import):
+                      modules = [alias.name for alias in node.names]
+                  elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                      modules = [node.module]
+                  else:
+                      continue
+                  for module in modules:
+                      if module.split(".")[0] in providers:
+                          violations.append(f"{path}:{node.lineno}: direct import of {module}")
+
+          blocked = providers | {
+              "langchain", "llama-index", "autogen", "pyautogen", "crewai",
+              "semantic-kernel", "openai-agents", "smolagents", "pydantic-ai",
+          }
+          with Path("uv.lock").open("rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          for package in packages:
+              name = re.sub(r"[-_.]+", "-", package["name"].lower())
+              if any(name == prefix or name.startswith(f"{prefix}-") for prefix in blocked):
+                  violations.append(f"uv.lock: forbidden dependency {name}")
+
+          if violations:
+              raise SystemExit("\n".join(violations))
+          PY
+
       - name: Ruff lint
         run: uv run ruff check .
 
