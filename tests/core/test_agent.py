@@ -326,14 +326,18 @@ async def test_workspace_and_tool_context(tmp_path: Path) -> None:
     assert (spy.ctx.session_id, spy.ctx.task_id, spy.ctx.user_id) == (task.session_id, "t_1", "owner")
 
 
-async def test_context_breakdown_and_compact(tmp_path: Path) -> None:
+@pytest.mark.parametrize("context_window", [8192, 128000])
+async def test_context_breakdown_and_compact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_window: int
+) -> None:
+    monkeypatch.setenv("ASSISTANT__LLM__CONTEXT_WINDOW", str(context_window))
     h = Harness(tmp_path, ["Ответ"])
     task, _ = await h.run()
     breakdown = await h.agent.context_breakdown(task.session_id)
     assert set(breakdown) == {"system", "tools", "agents_md", "skills", "history", "total", "window"}
     assert breakdown["system"] > 0 and breakdown["tools"] > 0 and breakdown["history"] > 0
     assert breakdown["total"] == breakdown["system"] + breakdown["tools"] + breakdown["history"]
-    assert breakdown["window"] == 128000
+    assert breakdown["window"] == context_window
     with pytest.raises(KeyError):
         await h.agent.context_breakdown("s_missing")
     result = await h.agent.compact(task.session_id)  # 2 сообщения — сжимать нечего

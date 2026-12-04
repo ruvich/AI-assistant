@@ -15,7 +15,7 @@ import httpx
 
 from assistant.config import Settings, get_settings
 from assistant.contracts import LLMDone, LLMError, LLMEvent, Message, TextDelta, ToolCall, ToolSpec, Usage
-from assistant.observability.tracing import current_trace_id, span
+from assistant.observability.tracing import current_trace_id, init_tracing, span
 
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout)
@@ -195,8 +195,14 @@ class HttpLLMClient:
         trace_meta: dict[str, str] | None = None,
     ) -> AsyncIterator[LLMEvent]:
         model_name = self._model(model)
-        body = self._chat_body(messages, tools, model_name, trace_meta)
-        async with span("llm.chat", "LLM", {"model": model_name}) as sp:
+        async with span("llm.chat", "LLM", {"model": model_name}, activate=False) as sp:
+            if sp.trace_id != "-":
+                trace_meta = {"trace_id": sp.trace_id, **(trace_meta or {})}
+            body = self._chat_body(messages, tools, model_name, trace_meta)
+            if messages:
+                sp.set_attribute(
+                    "input.value", messages[-1].model_dump(mode="json", exclude={"kind"}, exclude_none=True)
+                )
             attempt = 0
             while True:
                 emitted = False
@@ -211,6 +217,9 @@ class HttpLLMClient:
                                     "input_tokens": event.usage.input_tokens,
                                     "output_tokens": event.usage.output_tokens,
                                     "cached_tokens": event.usage.cached_tokens,
+                                    "output.value": event.message.model_dump(
+                                        mode="json", exclude={"kind"}, exclude_none=True
+                                    ),
                                 }
                             )
                             yield event
@@ -304,7 +313,10 @@ class HttpLLMClient:
     async def embed(self, texts: list[str], model: str = "embed") -> list[list[float]]:
         model_name = self._model(model)
         vectors: list[list[float]] = []
-        async with span("llm.embed", "LLM", {"model": model_name, "count": len(texts)}):
+        async with span(
+            "llm.embed", "LLM", {"model": model_name, "count": len(texts), "input.value": texts[:1]}
+        ) as sp:
+            prompt_tokens: int | None = None
             for start in range(0, len(texts), EMBED_BATCH):
                 batch = texts[start : start + EMBED_BATCH]
                 data = await self._post_json("/embeddings", {"model": model_name, "input": batch})
@@ -312,6 +324,14 @@ class HttpLLMClient:
                 if len(items) != len(batch):
                     raise LLMError(f"Шлюз вернул {len(items)} эмбеддингов вместо {len(batch)}")
                 vectors.extend(item["embedding"] for item in items)
+                usage = data.get("usage")
+                if isinstance(usage, dict) and isinstance(tokens := usage.get("prompt_tokens"), int):
+                    prompt_tokens = (prompt_tokens or 0) + tokens
+            if prompt_tokens is not None:
+                sp.set_attributes({"input_tokens": prompt_tokens, "output_tokens": 0})
+            sp.set_attribute(
+                "output.value", {"vectors": len(vectors), "dimensions": len(vectors[0]) if vectors else 0}
+            )
         return vectors
 
     async def _post_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -346,6 +366,7 @@ async def _demo(text: str) -> int:
         print(exc, file=sys.stderr)
         return 2
     async with client:
+        init_tracing(settings)
         try:
             async for event in client.stream([Message(role="user", content=text)]):
                 if isinstance(event, TextDelta):
