@@ -11,6 +11,7 @@ from assistant.contracts import AgentRunner, ExecutorFactory, LongTermMemory
 from assistant.core.agent import Agent
 from assistant.core.skills import SkillRegistry
 from assistant.llm.client import HttpLLMClient
+from assistant.mcp.manager import McpManager
 from assistant.observability.logging import configure_logging, get_logger
 from assistant.observability.tracing import init_tracing
 from assistant.runtime.approvals import PgApprovalService
@@ -18,12 +19,24 @@ from assistant.runtime.bus import InProcessEventBus
 from assistant.runtime.notifier import Notifier
 from assistant.runtime.queue import PgTaskQueue, Worker
 from assistant.sandbox.local_executor import make_executor_factory
+from assistant.scheduler.scheduler import Scheduler
 from assistant.storage.db import create_pool, migrate
 from assistant.storage.memory import PgLongTermMemory
 from assistant.storage.sessions import PgSessionStore
+from assistant.tools.calendar_caldav import CalendarCreateEventTool, CalendarListEventsTool
+from assistant.tools.calendar_ics import ScheduleGetTool
 from assistant.tools.fs import fs_tools
+from assistant.tools.github import (
+    GitHubCreateIssueTool,
+    GitHubGetFileTool,
+    GitHubListIssuesTool,
+    GitHubListPullsTool,
+)
+from assistant.tools.market import MarketSearchTool
 from assistant.tools.memory_tools import ForgetTool, RecallTool, RememberTool
 from assistant.tools.registry import ToolRegistry
+from assistant.tools.reminders import ReminderCancelTool, ReminderCreateTool, ReminderListTool
+from assistant.tools.search import FetchUrlTool, WebSearchTool
 from assistant.tools.shell import RunShellTool
 from assistant.tools.skill_tool import LoadSkillTool
 
@@ -91,6 +104,37 @@ def build_tools(app: App) -> None:
         app.registry.register(RememberTool(app.memory))
         app.registry.register(RecallTool(app.memory))
         app.registry.register(ForgetTool(app.memory))
+    # INT: ключи (Tavily, GitHub, CalDAV, ICS) читаются при вызове — без них инструмент вернёт ошибку модели
+    settings = app.settings
+    for tool in (
+        WebSearchTool(settings),  # INT-03
+        FetchUrlTool(),
+        GitHubListIssuesTool(settings),  # INT-04
+        GitHubCreateIssueTool(settings),
+        GitHubListPullsTool(settings),
+        GitHubGetFileTool(settings),
+        ReminderCreateTool(app.pool, settings),  # INT-05
+        ReminderListTool(app.pool, settings),
+        ReminderCancelTool(app.pool),
+        CalendarListEventsTool(settings),  # INT-06
+        CalendarCreateEventTool(settings),
+        ScheduleGetTool(settings),  # INT-07
+        MarketSearchTool(settings),  # INT-09
+    ):
+        app.registry.register(tool)
+
+
+class _McpService:
+    """McpManager останавливается методом close(), а App ждёт от служб stop()."""
+
+    def __init__(self, manager: McpManager) -> None:
+        self.manager = manager
+
+    async def start(self) -> None:
+        await self.manager.start()
+
+    async def stop(self) -> None:
+        await self.manager.close()
 
 
 async def build_app(settings: Settings) -> App:
@@ -133,5 +177,8 @@ async def build_app(settings: Settings) -> App:
             worker=worker,
         )
         build_tools(app)
+        if settings.mcp_servers:  # INT-02: инструменты MCP регистрируются в общем реестре при start()
+            app.mcp_manager = _McpService(McpManager(settings, registry))
+        app.scheduler = Scheduler(pool, app.notifier, queue, sessions, settings)  # INT-05
         app._resources = resources.pop_all()
         return app
