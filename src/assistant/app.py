@@ -49,7 +49,7 @@ class App:
     approvals: PgApprovalService
     notifier: Notifier
     worker: Worker
-    # INT-02, INT-05 и SRV-06 подключают свои службы здесь.
+    # INT-02 и INT-05 подключают свои службы здесь.
     mcp_manager: Service | None = None
     scheduler: Service | None = None
     telegram: Service | None = None
@@ -57,13 +57,18 @@ class App:
 
     async def start(self) -> None:
         try:
-            self.settings.secret("TELEGRAM_BOT_TOKEN")
+            token = self.settings.secret("TELEGRAM_BOT_TOKEN")
         except RuntimeError:
             telegram = None
         else:
+            if self.telegram is None:
+                from assistant.channels.telegram_bot import TelegramBot
+
+                bot = TelegramBot(self, token)
+                self._resources.push_async_callback(bot.close)
+                await bot.connect()
+                self.telegram = bot
             telegram = self.telegram
-            if telegram is None:
-                log.warning("telegram.unavailable", ticket="SRV-06")
         if self.settings.mcp_servers and self.mcp_manager is None:
             log.warning("mcp.unavailable", ticket="INT-02")
         for service in (self.mcp_manager, self.worker, self.scheduler, telegram):
