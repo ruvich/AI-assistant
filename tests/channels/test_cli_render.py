@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import socket
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -16,6 +17,7 @@ from assistant.channels import cli as channel
 from assistant.channels.cli import Chat, prompts
 from assistant.config import Settings
 from assistant.contracts import AgentEvent
+from assistant.llm.mock import text_reply
 from assistant.server.api import create_app
 from tests.fakes import FakeRunner
 
@@ -263,6 +265,9 @@ async def test_chat_over_http_and_sse(db_pool, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ASSISTANT_API_TOKEN", "test-token")
     monkeypatch.setenv("ASSISTANT_LLM_KEY", "test-key")
+    monkeypatch.setattr(
+        composition.HttpLLMClient, "complete", AsyncMock(return_value=text_reply('{"facts":[]}'))
+    )
     monkeypatch.setattr(composition, "configure_logging", lambda _: None)
     monkeypatch.setattr(composition, "init_tracing", lambda _: None)
     monkeypatch.setattr(composition, "Agent", lambda llm, registry, sessions, *a, **kw: Runner(sessions))

@@ -8,7 +8,7 @@ import pytest
 
 import assistant.app as composition
 from assistant.config import Settings
-from assistant.llm.mock import MockLLMClient
+from assistant.llm.mock import MockLLMClient, text_reply
 from assistant.server import api
 from tests.fakes import FakeExecutorFactory, FakeRunner
 
@@ -20,6 +20,10 @@ AUTH = {"Authorization": "Bearer test-token"}
 def settings(db_pool, monkeypatch, tmp_path):
     monkeypatch.setenv("ASSISTANT_API_TOKEN", "test-token")
     monkeypatch.setenv("ASSISTANT_LLM_KEY", "test-key")
+    monkeypatch.setattr(composition.HttpLLMClient, "embed", MockLLMClient([]).embed)
+    monkeypatch.setattr(
+        composition.HttpLLMClient, "complete", AsyncMock(return_value=text_reply('{"facts":[]}'))
+    )
     monkeypatch.setattr(composition, "configure_logging", lambda _: None)
     monkeypatch.setattr(composition, "init_tracing", lambda _: None)
     return Settings(
@@ -205,7 +209,48 @@ async def test_real_agent_with_mock_model(settings, monkeypatch):
             "write_file",
             "load_skill",
             "run_shell",
+            "remember",
+            "recall",
+            "forget",
         }
+
+
+async def test_memory_across_sessions(settings, monkeypatch):
+    fact = "Владелец пьёт кофе без сахара"
+    extraction = MockLLMClient([json.dumps({"facts": [{"text": fact, "tags": ["напитки"]}]}), '{"facts":[]}'])
+    monkeypatch.setattr(composition.HttpLLMClient, "complete", extraction.complete)
+    monkeypatch.setattr(composition, "make_executor_factory", lambda _: FakeExecutorFactory())
+
+    async def reply(self, messages, **kwargs):
+        remembered = any(m.kind == "env" and fact in (m.content or "") for m in messages)
+        yield text_reply("Кофе без сахара" if remembered else "Принято")
+
+    monkeypatch.setattr(composition.HttpLLMClient, "stream", reply)
+    server = api.create_app(settings)
+    async with (
+        server.router.lifespan_context(server),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url=BASE, headers=AUTH) as client,
+        asyncio.timeout(10),
+    ):
+
+        async def ask(channel, text):
+            sid = (await client.post("sessions", json={"channel": channel})).json()["id"]
+            key = (
+                await client.post("tasks", json={"session_id": sid, "channel": channel, "text": text})
+            ).json()["task_id"]
+            while True:
+                task = (await client.get(f"tasks/{key}")).json()
+                if task["finished_at"]:
+                    assert task["status"] == "done"
+                    return task["result"]
+                await asyncio.sleep(0.02)
+
+        await ask("telegram", "Запомни: я пью кофе без сахара")
+        while not (await client.get("memories")).json()["content"]:
+            await asyncio.sleep(0.02)
+        found = (await client.get("memories", params={"q": "кофе"})).json()["content"]
+        assert found[0]["text"] == fact and found[0]["score"] > 0
+        assert await ask("cli", "Какой кофе мне сделать?") == "Кофе без сахара"
 
 
 async def test_lifecycle_order(settings, monkeypatch):

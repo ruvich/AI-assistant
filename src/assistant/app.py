@@ -19,8 +19,10 @@ from assistant.runtime.notifier import Notifier
 from assistant.runtime.queue import PgTaskQueue, Worker
 from assistant.sandbox.local_executor import make_executor_factory
 from assistant.storage.db import create_pool, migrate
+from assistant.storage.memory import PgLongTermMemory
 from assistant.storage.sessions import PgSessionStore
 from assistant.tools.fs import fs_tools
+from assistant.tools.memory_tools import ForgetTool, RecallTool, RememberTool
 from assistant.tools.registry import ToolRegistry
 from assistant.tools.shell import RunShellTool
 from assistant.tools.skill_tool import LoadSkillTool
@@ -85,6 +87,10 @@ def build_tools(app: App) -> None:
         app.registry.register(tool)
     app.registry.register(LoadSkillTool(app.skills))
     app.registry.register(RunShellTool())
+    if app.memory is not None:
+        app.registry.register(RememberTool(app.memory))
+        app.registry.register(RecallTool(app.memory))
+        app.registry.register(ForgetTool(app.memory))
 
 
 async def build_app(settings: Settings) -> App:
@@ -102,7 +108,7 @@ async def build_app(settings: Settings) -> App:
         sessions = PgSessionStore(pool)
         registry = ToolRegistry()
         skills = SkillRegistry(settings.skills_dirs)
-        memory = None  # SRV-07
+        memory = PgLongTermMemory(pool, llm)
         agent = Agent(llm, registry, sessions, executors, settings, memory=memory, skills=skills)
         bus = InProcessEventBus()
         queue = PgTaskQueue(pool)

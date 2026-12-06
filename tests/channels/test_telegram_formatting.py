@@ -15,6 +15,7 @@ from assistant.channels import telegram_bot as tg
 from assistant.channels.cli import Chat
 from assistant.config import Settings
 from assistant.contracts import AgentEvent
+from assistant.llm.mock import text_reply
 from assistant.server.api import create_app
 from tests.fakes import FakeRunner
 
@@ -99,6 +100,9 @@ async def runtime(db_pool, monkeypatch, tmp_path, request):
     monkeypatch.setenv("TELEGRAM_OWNER_ID", "42")
     monkeypatch.setenv("ASSISTANT_LLM_KEY", "test-key")
     monkeypatch.setenv("ASSISTANT_API_TOKEN", "test-api")
+    monkeypatch.setattr(
+        composition.HttpLLMClient, "complete", AsyncMock(return_value=text_reply('{"facts":[]}'))
+    )
     monkeypatch.setattr(composition, "configure_logging", lambda _: None)
     monkeypatch.setattr(composition, "init_tracing", lambda _: None)
     settings = Settings(app={"name": "Мой & бот"}, sandbox={"mode": "local"}, workspace_root=tmp_path)
