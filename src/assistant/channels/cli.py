@@ -104,6 +104,7 @@ class Chat:
         self.approval: str | None = None
         self.tasks: dict[str, list[str]] = {}
         self._finished: set[str] = set()
+        self._recovered: set[str] = set()
         self._submitting = False
         self._prompt: PromptSession | None = None
         self._draft = Document()
@@ -153,6 +154,12 @@ class Chat:
     def handle(self, event: AgentEvent) -> None:
         kind, data, sid, key = event.type, event.data, event.session_id, event.task_id
         if kind == "notification":
+            if key and data.get("source") == "system":
+                if key in self._recovered:
+                    return
+                self._recovered.add(key)
+                if sid and key in self.tasks.get(sid, []):
+                    self.tasks[sid].remove(key)
             self.say(data["text"], "blue")
             return
         if sid and key:
@@ -214,7 +221,9 @@ class Chat:
             self._prompt.app.invalidate()
 
     async def listen(self) -> None:
+        delay = 1
         while True:
+            connected = None
             try:
                 async with self.client.stream(
                     "GET",
@@ -222,19 +231,22 @@ class Chat:
                     headers={"Accept": "text/event-stream"},
                     timeout=httpx.Timeout(10, read=45),
                 ) as response:
-                    if not response.is_success:
+                    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
                         await response.aread()
-                    check(response)
+                        check(response)
+                    response.raise_for_status()
                     self.ready.set()
+                    connected = asyncio.get_running_loop().time()
                     async for event in events(response):
+                        delay = 1
                         self.handle(event)
-            except (httpx.HTTPError, ApiError, ValueError) as exc:
-                if not self.ready.is_set():
-                    raise ApiError(
-                        "Не удалось открыть поток событий. Проверьте assistant serve. " + str(exc)
-                    ) from exc
-            self.say("Связь с сервером прервана. Переподключаюсь…", "yellow")
-            await asyncio.sleep(1)
+            except (httpx.HTTPError, ValueError):
+                pass
+            if connected is not None and asyncio.get_running_loop().time() - connected >= 15:
+                delay = 1
+            self.say(f"Связь с сервером прервана. Повтор через {delay} с.", "yellow")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 8)
 
     async def answer(self, key: str, line: str) -> None:
         if self.approval != key:
@@ -410,7 +422,16 @@ async def run_chat(settings: Settings, *, resume: bool = False, session_id: str 
                     await asyncio.wait((reader, ready), return_when=asyncio.FIRST_COMPLETED)
                     if reader.done():
                         await reader
-                    await chat.interact()
+                    interaction = asyncio.create_task(chat.interact())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (reader, interaction), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for job in done:
+                            await job
+                    finally:
+                        interaction.cancel()
+                        await asyncio.gather(interaction, return_exceptions=True)
                 finally:
                     reader.cancel()
                     ready.cancel()

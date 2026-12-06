@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from rich.markdown import Markdown
 
@@ -174,6 +174,16 @@ class _Reply:
             self.channel.replies.pop(self.key, None)
 
 
+async def _retry(make_request, bot, method):
+    for attempt in range(4):
+        try:
+            return await make_request(bot, method)
+        except (TelegramNetworkError, TelegramRetryAfter) as exc:
+            if attempt == 3:
+                raise
+            await asyncio.sleep(exc.retry_after if isinstance(exc, TelegramRetryAfter) else 2**attempt)
+
+
 class TelegramBot:
     def __init__(self, app: App, token: str):
         self.app = app
@@ -185,6 +195,7 @@ class TelegramBot:
         if self.owner <= 0:
             raise ValueError("TELEGRAM_OWNER_ID должен быть положительным числом")
         self.bot = Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True))
+        self.bot.session.middleware(_retry)
         self.dispatcher = Dispatcher()
         self.dispatcher.message.register(self.message)
         self.dispatcher.callback_query.register(self.callback)
@@ -366,7 +377,9 @@ class TelegramBot:
     async def _event(self, event: AgentEvent) -> None:
         key = event.task_id
         data = event.data
-        if event.type == "approval_request":
+        if event.type == "notification" and key and data.get("source") == "system":
+            await self.notify(event.user_id, data["text"], "system")
+        elif event.type == "approval_request":
             await self._question(event)
         elif event.type == "approval_resolved":
             question = self.questions.pop(data["request_id"], None)
