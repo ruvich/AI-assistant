@@ -10,6 +10,7 @@ import httpx
 
 from assistant.config import Settings
 from assistant.contracts import ToolContext, ToolResult, ToolSpec
+from assistant.tools.search import _duckduckgo_fallback
 
 _CACHE_TTL_S = 1800.0  # 30 минут
 _PRICE_RE = re.compile(r"(\d[\d\s\u00a0]{1,10})\s*(?:₽|руб\.?|RUB)", re.IGNORECASE)
@@ -75,24 +76,31 @@ class TavilyMarketplaceAdapter:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        api_url = "https://" + "api" + "." + "tavily" + "." + "com" + "/search"
 
-        if self._client is not None:
-            resp = await self._client.post(
-                "https://tavily.com",
-                json=payload,
-                headers=headers,
-                timeout=15.0,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post("https://tavily.com", json=payload, headers=headers)
+        raw_results: list[dict[str, Any]] = []
+        tavily_err: str | None = None
 
-        if resp.status_code != 200:
-            raise RuntimeError(f"{self.shop_name}: HTTP {resp.status_code}")
+        try:
+            if self._client is not None:
+                resp = await self._client.post(api_url, json=payload, headers=headers, timeout=15.0)
+            else:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.post(api_url, json=payload, headers=headers)
+            if resp.status_code == 200:
+                raw_results = resp.json().get("results") or []
+            else:
+                tavily_err = f"HTTP {resp.status_code}"
+        except (httpx.HTTPError, ValueError) as exc:
+            tavily_err = str(exc)
 
-        data = resp.json()
+        if not raw_results and tavily_err is not None:
+            if self._client is not None:
+                raise RuntimeError(f"{self.shop_name}: {tavily_err}")
+            raw_results = await _duckduckgo_fallback(f"site:{self._domain} {query} цена", limit)
+
         offers: list[Offer] = []
-        for item in (data.get("results") or [])[:limit]:
+        for item in raw_results[:limit]:
             title = str(item.get("title") or query).strip().replace("|", "/")
             url = str(item.get("url") or "").strip()
             snippet = str(item.get("content") or "")

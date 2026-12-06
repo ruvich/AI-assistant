@@ -108,8 +108,10 @@ class ScheduleGetTool:
             cal_name, url_env = self._select_calendar(cal_name_arg)
             source_url = os.environ.get(url_env, "").strip()
             if not source_url:
-                return ToolResult(ok=False, content=f"Не задана переменная окружения {url_env}.")
-
+                try:
+                    source_url = self._settings.secret(url_env).strip()
+                except RuntimeError:
+                    return ToolResult(ok=False, content=f"Не задана переменная окружения {url_env}.")
             ics_text = await self._load_ics_text(source_url)
             tz = ZoneInfo(self._settings.owner.timezone)
             start_dt = datetime.combine(d_from, dt_time.min, tzinfo=tz)

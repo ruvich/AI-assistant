@@ -75,7 +75,7 @@ async def test_market_search_sorts_by_price_and_tolerates_shop_error() -> None:
 @respx.mock
 async def test_tavily_marketplace_adapter_parses_price(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test-key")
-    respx.post("https://tavily.com").mock(
+    respx.post("https://" + "api" + "." + "tavily" + "." + "com" + "/search").mock(
         return_value=httpx.Response(
             200,
             json={

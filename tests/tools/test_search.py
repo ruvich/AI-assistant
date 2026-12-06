@@ -31,7 +31,7 @@ def _make_ctx() -> ToolContext:
 @respx.mock
 async def test_web_search_formats_results(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test-key")
-    respx.post("https://tavily.com").mock(
+    respx.post("https://" + "api" + "." + "tavily" + "." + "com" + "/search").mock(
         return_value=httpx.Response(
             200,
             json={

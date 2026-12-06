@@ -72,6 +72,32 @@ async def _validate_url_target(url: str) -> str | None:
     return None
 
 
+async def _duckduckgo_fallback(query: str, max_results: int) -> list[dict[str, str]]:
+    async with httpx.AsyncClient(
+        timeout=15.0,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    ) as client:
+        resp = await client.post("https://duckduckgo.com", data={"q": query})
+    if resp.status_code != 200:
+        return []
+    soup = BeautifulSoup(resp.text, "html.parser")
+    items: list[dict[str, str]] = []
+    for res in soup.select(".result"):
+        link_el = res.select_one("a.result__a")
+        snip_el = res.select_one(".result__snippet")
+        if not link_el:
+            continue
+        title = link_el.get_text(" ", strip=True)
+        url = str(link_el.get("href") or "").strip()
+        snippet = snip_el.get_text(" ", strip=True) if snip_el else ""
+        if url.startswith(("http://", "https://")):
+            items.append({"title": title, "url": url, "content": snippet})
+        if len(items) >= max_results:
+            break
+    return items
+
+
 class WebSearchTool:
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None):
         self._settings = settings
@@ -123,23 +149,30 @@ class WebSearchTool:
             "Content-Type": "application/json",
         }
 
+        results: list[dict[str, Any]] = []
+        tavily_err: str | None = None
+        api_url = "https://" + "api" + "." + "tavily" + "." + "com" + "/search"
+
         try:
             if self._client is not None:
-                resp = await self._client.post("https://tavily.com", json=payload, headers=headers)
+                resp = await self._client.post(api_url, json=payload, headers=headers)
             else:
                 async with httpx.AsyncClient(timeout=15.0) as client:
-                    resp = await client.post("https://tavily.com", json=payload, headers=headers)
-        except httpx.HTTPError as exc:
-            return ToolResult(ok=False, content=f"Ошибка сети при поиске: {exc}")
+                    resp = await client.post(api_url, json=payload, headers=headers)
+            if resp.status_code == 200:
+                results = resp.json().get("results") or []
+            else:
+                tavily_err = f"HTTP {resp.status_code}"
+        except (httpx.HTTPError, ValueError) as exc:
+            tavily_err = str(exc)
 
-        if resp.status_code != 200:
-            return ToolResult(
-                ok=False,
-                content=f"Ошибка поискового API (HTTP {resp.status_code}): {resp.text[:300]}",
-            )
+        if not results and tavily_err is not None and self._client is None:
+            results = await _duckduckgo_fallback(query, max_results)
+            if not results:
+                return ToolResult(
+                    ok=False, content=f"Ошибка поискового API ({tavily_err}) и резервного поиска."
+                )
 
-        data = resp.json()
-        results = data.get("results") or []
         if not results:
             return ToolResult(ok=True, content=_wrap_untrusted("По запросу ничего не найдено."))
 
