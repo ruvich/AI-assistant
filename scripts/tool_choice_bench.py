@@ -6,7 +6,6 @@ import sys
 from typing import Any
 
 import httpx
-from assistant.tools.market import MarketSearchTool
 
 from assistant.config import get_settings
 from assistant.contracts import AgentEvent, Task, TaskCancelled
@@ -22,6 +21,7 @@ from assistant.tools.github import (
     GitHubListIssuesTool,
     GitHubListPullsTool,
 )
+from assistant.tools.market import MarketSearchTool
 from assistant.tools.registry import ToolRegistry
 from assistant.tools.reminders import ReminderCancelTool, ReminderCreateTool, ReminderListTool
 from assistant.tools.search import FetchUrlTool, WebSearchTool
