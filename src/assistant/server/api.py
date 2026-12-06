@@ -2,8 +2,10 @@
 
 import asyncio
 import secrets
+import signal
+import threading
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager, suppress
 from importlib.metadata import version
 from typing import Annotated
 
@@ -82,6 +84,29 @@ async def services(request: Request) -> App:
 Runtime = Annotated[App, Depends(services)]
 
 
+@contextmanager
+def close_streams_on_signal(closing: asyncio.Event):
+    # Uvicorn ждёт окончания HTTP-ответов до выхода из lifespan.
+    # Разбудим SSE и передадим сигнал штатному обработчику сервера.
+    loop = asyncio.get_running_loop()
+    with ExitStack() as restore:
+        if threading.current_thread() is threading.main_thread():
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if hasattr(signal, "SIGBREAK"):
+                signals.append(signal.SIGBREAK)
+            for sig in signals:
+                previous = signal.getsignal(sig)
+                if callable(previous):
+
+                    def stop(signum, frame, handler=previous):
+                        loop.call_soon_threadsafe(closing.set)
+                        handler(signum, frame)
+
+                    signal.signal(sig, stop)
+                    restore.callback(signal.signal, sig, previous)
+        yield
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
 
@@ -91,7 +116,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             server.state.services = app
             await app.start()
-            yield
+            server.state.closing = asyncio.Event()
+            with close_streams_on_signal(server.state.closing):
+                yield
         finally:
             await app.aclose()
 
@@ -131,7 +158,8 @@ async def health(request: Request, app: Runtime):
         db = False
     try:
         async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
-            response = await client.get(app.settings.llm.base_url.rstrip("/") + "/health/liveliness")
+            base = app.settings.llm.base_url.rstrip("/").removesuffix("/v1")
+            response = await client.get(base + "/health/liveliness")
             gateway = response.is_success
     except httpx.HTTPError:
         gateway = False
@@ -222,13 +250,22 @@ async def cancel(task_id: str, app: Runtime):
     return {"cancelled": True}
 
 
-async def frames(app: App) -> AsyncIterator[str]:
+async def frames(app: App, closing: asyncio.Event) -> AsyncIterator[str]:
     # Один anext переживает несколько ping. Отмена на каждом таймауте закрыла бы подписку.
     stream = app.bus.subscribe(app.settings.owner.user_id)
     pending = asyncio.ensure_future(anext(stream))
+    shutdown = asyncio.create_task(closing.wait())
     try:
+        # CLI подключается только после старта воркера и пропускает уведомления о перезапуске.
+        for event in app.worker.recovered:
+            if event.user_id == app.settings.owner.user_id:
+                yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
         while True:
-            done, _ = await asyncio.wait([pending], timeout=PING_SECONDS)
+            done, _ = await asyncio.wait(
+                [pending, shutdown], timeout=PING_SECONDS, return_when=asyncio.FIRST_COMPLETED
+            )
+            if shutdown in done:
+                return
             if not done:
                 yield ": ping\n\n"
                 continue
@@ -239,7 +276,9 @@ async def frames(app: App) -> AsyncIterator[str]:
             pending = asyncio.ensure_future(anext(stream))
             yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
     finally:
+        shutdown.cancel()
         pending.cancel()
+        await asyncio.gather(shutdown, return_exceptions=True)
         with suppress(asyncio.CancelledError, StopAsyncIteration):
             await pending
         await stream.aclose()
@@ -253,9 +292,9 @@ class EventStream(StreamingResponse):
 
 
 @router.get("/events")
-async def events(app: Runtime):
+async def events(request: Request, app: Runtime):
     return EventStream(
-        frames(app),
+        frames(app, request.app.state.closing),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

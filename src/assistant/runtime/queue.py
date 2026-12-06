@@ -5,6 +5,7 @@ from typing import Any
 from uuid import uuid4
 
 import asyncpg
+import httpx
 
 from assistant.config import get_settings
 from assistant.contracts import (
@@ -21,8 +22,10 @@ from assistant.contracts import (
 )
 from assistant.observability.logging import get_logger
 from assistant.observability.tracing import current_trace_id, span
+from assistant.sandbox.docker_executor import DockerExecutorError
 
 log = get_logger(__name__)
+SHUTDOWN_SECONDS = 10
 
 
 class PgTaskQueue:
@@ -78,11 +81,17 @@ class PgTaskQueue:
 
 
 def _error_message(exc: Exception, trace_id: str) -> str:
+    if isinstance(exc, DockerExecutorError):
+        return "Не удалось запустить песочницу. Проверьте Docker и образ песочницы."
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "Истекло время ожидания. Повторите запрос."
     if isinstance(exc, LLMError):
         message = str(exc).lower()
         if "budget" in message or "бюджет" in message or exc.status == 402:
             return "Превышен бюджет ключа LLM-шлюза"
-        if exc.retryable or exc.status in (502, 503, 504) or "недоступен" in message:
+        if exc.status in (408, 504) or "timeout" in message or "timed out" in message:
+            return "Истекло время ожидания ответа шлюза моделей. Повторите запрос."
+        if exc.retryable or exc.status in (502, 503) or "недоступен" in message or "обрыв ответа" in message:
             return "Шлюз моделей недоступен"
     return f"Внутренняя ошибка, см. лог (trace_id {trace_id})"
 
@@ -105,7 +114,8 @@ class Worker:
         self.timeout = (
             get_settings().agent.approval_timeout_s if approval_timeout_s is None else approval_timeout_s
         )
-        self._active: dict[str, asyncio.Task[None]] = {}
+        self.recovered: list[AgentEvent] = []
+        self._active: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._dispatcher: asyncio.Task[None] | None = None
         self._stopping = False
@@ -113,10 +123,16 @@ class Worker:
     async def start(self) -> None:
         if self._dispatcher is not None:
             return
-        await self.queue.pool.execute(
+        rows = await self.queue.pool.fetch(
             """UPDATE tasks SET status='failed',error='прервано перезапуском сервера',finished_at=now()
-               WHERE status='running'"""
+               WHERE status='running' RETURNING id AS task_id,user_id,session_id"""
         )
+        self.recovered.clear()
+        for row in rows:
+            text = f"Задача {row['task_id']} прервана перезапуском сервера. Повторите запрос."
+            event = AgentEvent(type="notification", **row, data={"source": "system", "text": text})
+            self.recovered.append(event)
+            await self.bus.publish(event)
         self._stopping = False
         self._dispatcher = asyncio.create_task(self._dispatch())
 
@@ -126,10 +142,23 @@ class Worker:
         self._stopping = True
         self.queue.wakeup.set()
         await self._dispatcher
-        for cancel in self.queue.running.values():
-            cancel.set()
-        await asyncio.gather(*self._active.values())
-        await asyncio.gather(*self._background)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SHUTDOWN_SECONDS
+        active = [job for _, job in self._active.values()]
+        if active:
+            await asyncio.wait(active, timeout=SHUTDOWN_SECONDS)
+            for key, job in self._active.values():
+                # Не прерываем запись уже полученного результата в БД.
+                if cancel := self.queue.running.get(key):
+                    cancel.set()
+                    job.cancel()
+            await asyncio.gather(*active)
+        # Завершившиеся задачи могли запустить извлечение памяти.
+        if self._background:
+            _, pending = await asyncio.wait(self._background, timeout=max(0, deadline - loop.time()))
+            for job in pending:
+                job.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         self._dispatcher = None
 
     async def _dispatch(self) -> None:
@@ -143,7 +172,7 @@ class Worker:
                     break
                 if task is None:
                     break
-                self._active[task.session_id] = asyncio.create_task(self._run(task))
+                self._active[task.session_id] = task.id, asyncio.create_task(self._run(task))
             if not self._stopping:
                 # Повторяем выборку и для строк, пропущенных из-за SKIP LOCKED.
                 try:
@@ -194,7 +223,7 @@ class Worker:
             status = "done"
             result = answer.text
             usage = answer.usage.model_dump()
-        except TaskCancelled:
+        except (TaskCancelled, asyncio.CancelledError):
             status = "cancelled"
         except Exception as exc:  # noqa: BLE001 — любой сбой агента завершает только эту задачу
             status = "failed"
